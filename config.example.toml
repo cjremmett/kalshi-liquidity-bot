@@ -1,0 +1,28 @@
+[bot]
+mode = "paper"
+evaluation_interval_seconds = 5
+
+[portfolio]
+max_capital_usd = "500.00"
+
+[strategy]
+minimum_projected_reward_usd = "1.00"
+max_price_levels_per_market = 5
+improvement_bps = 25
+
+[[markets]]
+ticker = "EXAMPLE-A"
+enabled = false
+outcome = "YES"
+max_buy_price = "0.35"
+max_capital_usd = "100.00"
+sell_policy = "at_cost"
+
+[[markets]]
+ticker = "EXAMPLE-B"
+enabled = false
+outcome = "NO"
+max_buy_price = "0.20"
+max_capital_usd = "150.00"
+sell_policy = "minimum_price"
+min_sell_price = "0.28"

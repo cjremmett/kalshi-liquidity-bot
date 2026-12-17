@@ -1,0 +1,15 @@
+.env
+.env.*
+!.env.example
+config.toml
+config.*.toml
+!config.example.toml
+*.pem
+*.key
+*.log
+*.parquet
+/target
+__pycache__
+.venv
+/local
+.git

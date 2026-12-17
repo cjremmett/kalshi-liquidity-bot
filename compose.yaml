@@ -1,0 +1,60 @@
+name: kalshi-liquidity-bot
+x-db: &db
+  PGHOST: postgresql
+  PGUSER: liquidity
+  PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+  PGDATABASE: liquidity
+services:
+  postgresql:
+    image: postgres:18.4
+    environment:
+      POSTGRES_USER: liquidity
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: liquidity
+    volumes: [data:/var/lib/postgresql]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "liquidity"]
+      interval: 3s
+      retries: 20
+  migrate:
+    build: &storage
+      context: .
+      dockerfile: Dockerfile.storage
+    environment: *db
+    command: [alembic, upgrade, head]
+    depends_on:
+      postgresql: {condition: service_healthy}
+  bot:
+    build: .
+    environment:
+      <<: *db
+      KALSHI_API_KEY_ID: ${KALSHI_API_KEY_ID}
+      KALSHI_PRIVATE_KEY_BASE64: ${KALSHI_PRIVATE_KEY_BASE64}
+      KALSHI_TRADING_KEY_ID: ${KALSHI_TRADING_KEY_ID:-}
+      KALSHI_TRADING_PRIVATE_KEY_BASE64: ${KALSHI_TRADING_PRIVATE_KEY_BASE64:-}
+      LIVE_TRADING: ${LIVE_TRADING:-disabled}
+      BOT_DISCORD_WEBHOOK_URL: ${BOT_DISCORD_WEBHOOK_URL:-}
+      CONFIG: /app/config.toml
+    volumes: [./config.toml:/app/config.toml:ro]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    restart: unless-stopped
+    stop_grace_period: 2m
+    read_only: true
+  archiver:
+    build: *storage
+    environment:
+      <<: *db
+      BOT_DISCORD_WEBHOOK_URL: ${BOT_DISCORD_WEBHOOK_URL:-}
+    command: [python, -u, archive.py, --loop]
+    restart: unless-stopped
+    volumes:
+      - type: bind
+        source: ${ARCHIVE_DIR:-/nas/kalshi-liquidity-bot}
+        target: /archive
+        bind: {create_host_path: false}
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+volumes:
+  data: {}
