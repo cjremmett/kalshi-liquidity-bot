@@ -48,10 +48,12 @@ FROM candidate_allocations WHERE id=:'cid'
 ORDER BY selected DESC,usd_per_second DESC LIMIT 20;
 
 SELECT ts,id,ticker,kind,data FROM journal
-WHERE cycle=:'cid' AND kind IN ('decision','risk','intent','order','fill','disposal')
+WHERE cycle=:'cid' AND kind IN ('decision','risk','intent','order','requeue','fill','disposal')
 ORDER BY id;
 ROLLBACK;
 ```
+
+A retained opening quote may subsequently generate a `requeue` journal event. The event records the client ID, contracts ahead and estimated contracts behind in hundredths. Verify an `order` cancellation with reason `opening_requeue`, then check the next evaluation and a new intent for a replacement. The optimizer replay covers quote selection. Queue actions also depend on the latest feed and the saved queue observation.
 
 Trace an order across cycles. Replace the synthetic client ID with one from the intent. For an unchanged order, the decision's `extend_expiry` map records proposed deadlines by client ID. Look for a successful amend request and an `order` event with action `extend_expiry` before counting a renewal. The order keeps its original identity. A `stale_resting` journal entry records a reread or an exact stale row excluded after a confirmed cancellation.
 

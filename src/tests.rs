@@ -759,3 +759,101 @@ async fn expiry_only_amend_repeats_original_total_and_rejects_unexpected_changes
     assert!(paper.extend_expiry(&o, 1200).await.is_err());
     assert_eq!(paper.writes, 0);
 }
+
+#[test]
+fn requeue_requires_five_minutes_and_competitors_behind_on_the_opening_side() {
+    for outcome in [Outcome::YES, Outcome::NO] {
+        let mut i = input0();
+        i.market.outcome = outcome;
+        let mut o = Order {
+            outcome,
+            exchange: Some("abc".into()),
+            created: 700_001,
+            expires: 1250,
+            filled: 100,
+            quote: q(
+                false,
+                if outcome == Outcome::YES { 4000 } else { 5000 },
+                900,
+            ),
+            ..order()
+        };
+        i.current = vec![o.quote.clone()];
+        let queue = |ahead: &str| json!({"queue_positions":[{"market_ticker":"EXAMPLE-A","order_id":"abc","queue_position_fp":ahead}]});
+        let measure = |i: &Input, o: &Order, ahead: &str| {
+            engine::opening_queue(i, o, &queue(ahead), Mode::Live, 1000)
+        };
+        assert_eq!(measure(&i, &o, "0.00"), None);
+        o.created -= 1;
+        // A renewal and a restart leave the original cooldown in force.
+        o = serde_json::from_value(json!(o)).unwrap();
+        assert_eq!(measure(&i, &o, "99.99"), Some((9999, 1)));
+        assert_eq!(measure(&i, &o, "100.00"), None);
+        assert_eq!(measure(&i, &o, "100.01"), None);
+        assert_eq!(measure(&i, &o, "0.00"), Some((0, 10000)));
+        assert_eq!(
+            engine::opening_queue(&i, &o, &Value::Null, Mode::Paper, 1000),
+            Some((100, 9900))
+        );
+        i.current.push(o.quote.clone());
+        assert_eq!(measure(&i, &o, "0.00"), None);
+        i.current.pop();
+        o.expires = 1010;
+        assert_eq!(measure(&i, &o, "0.00"), None);
+        o.expires = 1200;
+        // An exit can have a YES bid or ask on the wire.
+        o.quote.sell = true;
+        i.current = vec![o.quote.clone()];
+        assert_eq!(measure(&i, &o, "0.00"), None);
+        assert_eq!(
+            engine::opening_queue(&i, &o, &Value::Null, Mode::Paper, 1000),
+            None
+        );
+    }
+}
+
+#[test]
+fn live_requeue_rejects_uncertain_queue_identity_or_depth() {
+    let mut i = input0();
+    let mut o = Order {
+        exchange: Some("abc".into()),
+        created: 1,
+        ..order()
+    };
+    i.current = vec![o.quote.clone()];
+    let measure =
+        |i: &Input, o: &Order, queue: &Value| engine::opening_queue(i, o, queue, Mode::Live, 500);
+    let row = json!({"market_ticker":o.ticker,"order_id":"abc","queue_position_fp":"0.00"});
+    let queue = json!({"queue_positions":[row]});
+    assert_eq!(measure(&i, &o, &queue), Some((0, 10000)));
+    for bad in [
+        Value::Null,
+        json!({}),
+        json!({"queue_positions":[]}),
+        json!({"queue_positions":[row,row]}),
+    ] {
+        assert_eq!(measure(&i, &o, &bad), None);
+    }
+    for (k, v) in [
+        ("order_id", json!("def")),
+        ("market_ticker", json!("EXAMPLE-B")),
+        ("queue_position_fp", Value::Null),
+        ("queue_position_fp", json!("-0.01")),
+        ("queue_position_fp", json!("0.001")),
+        ("queue_position_fp", json!("bad")),
+    ] {
+        let mut bad = queue.clone();
+        bad["queue_positions"][0][k] = v;
+        assert_eq!(measure(&i, &o, &bad), None);
+    }
+    o.exchange = None;
+    assert_eq!(measure(&i, &o, &queue), None);
+    o.exchange = Some("abc".into());
+    i.blocked = Some("external_activity".into());
+    assert_eq!(measure(&i, &o, &queue), None);
+    i.blocked = None;
+    i.book.yes.remove(&4000);
+    i.book.yes.insert(3900, 10000);
+    i.book.no.insert(4000, 10000);
+    assert_eq!(measure(&i, &o, &queue), None);
+}

@@ -51,6 +51,51 @@ pub(crate) fn renewal(i: &Input, o: &Order, now: i64, interval: u64) -> Result<O
     Ok((expires > o.expires && expires > now + 2).then_some(expires))
 }
 
+// The persisted creation time survives expiry amendments and restarts. Every
+// replacement starts its own five-minute wait, even at the same price.
+pub(crate) fn opening_queue(
+    i: &Input,
+    o: &Order,
+    queue: &Value,
+    mode: Mode,
+    at: i64,
+) -> Option<(i64, i64)> {
+    if o.quote.sell
+        || o.ticker != i.market.ticker
+        || o.outcome != i.market.outcome
+        || o.created <= 0
+        || at.checked_mul(1000)?.checked_sub(o.created)? < 300_000
+        || o.expires <= at + 10
+        || i.blocked.is_some()
+        || i.current
+            .iter()
+            .filter(|q| !q.sell && q.px == o.quote.px)
+            .count()
+            != 1
+    {
+        return None;
+    }
+    // Input depth already excludes our own remaining contracts. Queue position
+    // counts contracts ahead on this side at exactly this price.
+    let depth = *i.book.side(o.outcome == Outcome::NO).get(&o.quote.px)?;
+    let ahead = match mode {
+        Mode::Paper => o.ahead,
+        Mode::Live => {
+            let id = o.exchange.as_deref().filter(|id| !id.is_empty())?;
+            let mut rows = queue["queue_positions"]
+                .as_array()?
+                .iter()
+                .filter(|r| r["order_id"] == id);
+            let row = rows.next()?;
+            if rows.next().is_some() || row["market_ticker"] != o.ticker {
+                return None;
+            }
+            num(&row["queue_position_fp"], 2).ok()?
+        }
+    };
+    (ahead >= 0 && depth > ahead).then(|| (ahead, depth - ahead))
+}
+
 impl Engine {
     fn live(&self) -> bool {
         self.config.bot.mode == Mode::Live
@@ -151,6 +196,7 @@ impl Engine {
         outcome: Outcome,
         generation: u64,
         cycle_time: i64,
+        expected_opening_depth: Option<i64>,
     ) -> Result<bool> {
         ensure!(self.db.halted().await?.is_none(), "operator stop");
         ensure!(
@@ -160,6 +206,11 @@ impl Engine {
         let g = self.feed.as_ref().context("feed")?.cache.lock().unwrap();
         ensure!(g.ready && g.generation == generation, "feed changed");
         let book = g.books.get(t).context("missing book")?;
+        if let Some(depth) = expected_opening_depth
+            && book.side(outcome == Outcome::NO).get(&q.px) != Some(&depth)
+        {
+            return Ok(false);
+        }
         let (side, px) = q.wire(outcome);
         let opposite = book
             .side(side == "bid")
@@ -183,7 +234,7 @@ impl Engine {
         let t = &i.market.ticker;
         let now = Utc::now().timestamp();
         if !self
-            .check_write(t, q, i.market.outcome, generation, cycle_time)
+            .check_write(t, q, i.market.outcome, generation, cycle_time, None)
             .await?
         {
             return Ok(());
@@ -252,10 +303,11 @@ impl Engine {
         }
         Ok(())
     }
-    async fn execute(&mut self, c: &Cycle, p: &Plan, generation: u64) -> Result<()> {
+    async fn execute(&mut self, c: &Cycle, p: &Plan, generation: u64, queue: &Value) -> Result<()> {
         let mut cancel = vec![];
         let mut reduce = vec![];
         let mut renew = vec![];
+        let mut requeue = vec![];
         let mut create = vec![];
         let mut actions = vec![];
         for (i, input) in c.inputs.iter().enumerate() {
@@ -275,6 +327,10 @@ impl Engine {
                         renewal(input, o, c.at, self.config.bot.evaluation_interval_seconds)?
                     {
                         extensions.insert(key.clone(), expires);
+                    } else if let Some((ahead, behind)) =
+                        opening_queue(input, o, queue, self.config.bot.mode, c.at)
+                    {
+                        requeue.push((key.clone(), ahead, behind));
                     }
                 } else if let Some(pos) = target.iter().position(|q| {
                     q.px == o.quote.px
@@ -346,7 +402,7 @@ impl Engine {
             let o = &self.state.orders[&key];
             if o.expires <= Utc::now().timestamp()
                 || !self
-                    .check_write(&o.ticker, &o.quote, o.outcome, generation, c.at)
+                    .check_write(&o.ticker, &o.quote, o.outcome, generation, c.at, None)
                     .await?
             {
                 continue;
@@ -365,6 +421,43 @@ impl Engine {
                 json!({"action":"extend_expiry","client":key,"expires":expires}),
             );
             self.flush(vec![updated]).await?;
+        }
+        // Give required quote changes (especially exits) priority. Recheck
+        // same-price depth because the queue and book are separate snapshots.
+        if create.is_empty() && cancel.is_empty() && !reducing && !requeue.is_empty() {
+            let mut keys = vec![];
+            let mut events = vec![];
+            for (key, ahead, behind) in requeue {
+                let o = &self.state.orders[&key];
+                let own = if self.live() { o.quote.qty } else { 0 };
+                let expected = ahead + behind + own;
+                if !self
+                    .check_write(
+                        &o.ticker,
+                        &o.quote,
+                        o.outcome,
+                        generation,
+                        c.at,
+                        Some(expected),
+                    )
+                    .await?
+                {
+                    continue;
+                }
+                events.push(event(
+                    "requeue",
+                    &o.ticker,
+                    json!({"client":key,"ahead":ahead,"behind":behind}),
+                ));
+                keys.push(key);
+            }
+            if !keys.is_empty() {
+                self.flush(events).await?;
+                self.cancel(&keys, "opening_requeue").await?;
+                // Reconcile fills and replan before committing any replacement.
+                self.wake.notify_one();
+                return Ok(());
+            }
         }
         for (i, q) in create {
             self.submit(&c.inputs[i], &q, generation, c.at).await?;
@@ -630,8 +723,9 @@ impl Engine {
         }
         self.flush(events).await?;
         let plan = optimize(&cycle);
-        self.db.decision(&cycle, &plan, context).await?;
-        self.execute(&cycle, &plan, generation).await?;
+        self.db.decision(&cycle, &plan, &context).await?;
+        self.execute(&cycle, &plan, generation, &context["queue"])
+            .await?;
         Ok(true)
     }
 }

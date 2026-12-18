@@ -208,9 +208,9 @@ impl Db {
         &self,
         c: &Cycle,
         plan: &crate::optimizer::Plan,
-        context: Value,
+        context: &Value,
     ) -> Result<()> {
-        self.db.execute("INSERT INTO evaluation_cycles(id,session_id,config_id,inputs,plan,context) VALUES($1,$2,$3,$4,$5,$6)",&[&self.cycle,&self.session,&self.revision,&json!(c),&json!(plan),&context]).await?;
+        self.db.execute("INSERT INTO evaluation_cycles(id,session_id,config_id,inputs,plan,context) VALUES($1,$2,$3,$4,$5,$6)",&[&self.cycle,&self.session,&self.revision,&json!(c),&json!(plan),context]).await?;
         Ok(())
     }
 }

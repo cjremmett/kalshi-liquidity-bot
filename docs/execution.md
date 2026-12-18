@@ -24,6 +24,14 @@ The bot assumes a direct Kalshi membership with $0.0001 balance precision. At a 
 4. Preserve unknown outcomes after transport failure. Recover by exact client ID, ticker and exchange order ID. Reconcile cumulative fills from order-specific history in exchange time order. Apply only new fills, verify zero fees and prices, and commit ledger changes with their evidence. A smaller-than-expected cancel reduction can signal a fill. Reconcile before releasing that reservation.
 5. Errors trigger best-effort withdrawal. Ambiguous submissions and execution anomalies latch a stop. A connection failure, process kill, failed database or rejection can leave orders resting until canceled or expired. Verify directly with Kalshi in an incident.
 
+## Opening order queue priority
+
+An unchanged opening order can move to the back of its price level once it has rested for at least five minutes measured from its persisted creation time. This applies to purchases of the configured outcome, including a NO purchase shown as a YES ask. Inventory exits retain priority on unchanged quotes. Normal safety actions, price and size changes, and expiry renewals operate independently of this cooldown.
+
+The worker subtracts [Kalshi's queue position](https://docs.kalshi.com/api-reference/orders/get-queue-positions-for-orders) from the same-side, same-price competitor depth. It requires a positive difference, a unique match by exchange ID and ticker, and unchanged visible size on a final feed check. Missing or inconsistent data skips the optional cancellation. The observations can race other traders. Paper mode uses its simulated quantity ahead.
+
+Mandatory changes and expiry renewals take priority. After a queue cancellation the worker wakes immediately, reconciles, and replans. It submits a new post-only order only if still appropriate. A replacement starts a new five-minute wait. The resulting gap can lose reward snapshots. A position farther back may reduce fills but cannot prevent them.
+
 ## Paper matching
 
 The paper transport refuses exchange writes. The simulator initializes queue ahead from visible size at each quoted level. It consumes eligible subsequent public trades in price and time order, decrementing queue ahead first. It excludes block trades, trades preceding creation and trades after expiration. It cannot see exact cancellations ahead, recover missed trades, reproduce latency or model how the simulated orders would change the market. A paper fill is evidence about the simulator only.
