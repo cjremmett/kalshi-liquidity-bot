@@ -229,11 +229,43 @@ impl Api {
         self.send("POST", "/portfolio/events/orders", wire_order(o))
             .await
     }
-    pub async fn cancel(&mut self, id: &str, t: &str) -> Result<Value> {
+    pub async fn extend_expiry(&mut self, o: &Order, expires: i64) -> Result<()> {
+        let id = o.exchange.as_deref().context("missing exchange order")?;
+        check_order_id(id)?;
         ensure!(
-            id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && !id.is_empty(),
-            "bad order ID"
+            expires > o.expires && o.quote.qty > 0 && o.filled >= 0,
+            "invalid expiry amendment"
         );
+        let (side, px) = o.quote.wire(o.outcome);
+        // V2 count is the total fill limit, including any fills racing the
+        // request. Repeating that limit and price changes only the deadline.
+        let total = o
+            .quote
+            .qty
+            .checked_add(o.filled)
+            .context("order count overflow")?;
+        let r = self
+            .send(
+                "POST",
+                &format!("/portfolio/events/orders/{id}/amend?subaccount=0"),
+                json!({"ticker":o.ticker,"side":side,"price":price(px),"count":count(total),
+                "client_order_id":o.client,"expiration_time":expires,"exchange_index":-1}),
+            )
+            .await?;
+        ensure!(
+            r["order_id"] == id
+                && r.get("client_order_id").is_none_or(|v| v == &o.client)
+                && r["ts_ms"].is_i64()
+                && (r["remaining_count"].is_null()
+                    || num(&r["remaining_count"], 2)? == o.quote.qty)
+                && (r["fill_count"].is_null() || num(&r["fill_count"], 2)? == 0)
+                && (r["average_fee_paid"].is_null() || num(&r["average_fee_paid"], 6)? == 0),
+            "unexpected expiry amendment response"
+        );
+        Ok(())
+    }
+    pub async fn cancel(&mut self, id: &str, t: &str) -> Result<Value> {
+        check_order_id(id)?;
         self.send(
             "DELETE",
             &format!("/portfolio/events/orders/{id}?subaccount=0&market_ticker={t}"),
@@ -241,6 +273,13 @@ impl Api {
         )
         .await
     }
+}
+fn check_order_id(id: &str) -> Result<()> {
+    ensure!(
+        id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && !id.is_empty(),
+        "bad order ID"
+    );
+    Ok(())
 }
 pub fn wire_order(o: &Order) -> Value {
     let (side, p) = o.quote.wire(o.outcome);

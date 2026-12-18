@@ -345,7 +345,7 @@ async fn main() -> Result<()> {
             .map(|m| m.ticker.clone())
             .chain(state.orders.values().map(|o| o.ticker.clone()))
             .collect::<Vec<_>>();
-        let a = exchange::account(&mut api, &ts, &state, mode == Mode::Live).await?;
+        let a = exchange::account(&mut api, &ts, &mut state, mode == Mode::Live).await?;
         let mut events = vec![];
         if mode == Mode::Live {
             exchange::reconcile(&mut api, &mut state, &a, &mut events).await?;

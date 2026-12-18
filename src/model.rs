@@ -313,8 +313,17 @@ pub struct Input {
     pub current: Vec<Quote>,
     pub blocked: Option<String>,
 }
+// Unversioned historical inputs must regenerate the original candidate indices.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Scoring {
+    #[default]
+    LegacyClipped,
+    WholeLevels,
+}
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Cycle {
+    #[serde(default)]
+    pub scoring: Scoring,
     pub at: i64,
     pub config: Config,
     pub available: i64,

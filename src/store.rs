@@ -21,10 +21,22 @@ pub struct Order {
     pub filled: i64,
     pub created: i64,
 }
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ConfirmedCancel {
+    pub order: Order,
+    pub at_ms: i64,
+}
+
 #[derive(Default, Serialize, Deserialize, Clone)]
 pub struct State {
     pub orders: Map<Order>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub recent_cancels: Map<ConfirmedCancel>,
     pub inventory: Map<Inventory>,
+    // Preserve pre-upgrade estimates, but never count them toward a payout.
+    #[serde(default, rename = "accrued")]
+    pub legacy_accrued: Map<f64>,
+    #[serde(default, rename = "whole_level_accrued")]
     pub accrued: Map<f64>,
     pub last_ms: i64,
     pub credit_since: i64,

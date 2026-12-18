@@ -39,6 +39,7 @@ fn input0() -> Input {
 }
 fn cycle(inputs: Vec<Input>, available: i64) -> Cycle {
     Cycle {
+        scoring: Scoring::WholeLevels,
         inputs,
         available,
         config: config(),
@@ -153,16 +154,100 @@ fn no_crossing_or_opposite_exposure() {
 fn two_sided_snapshot_and_discount() {
     let mut i = input0();
     let a = [q(false, 4100, 2000)];
-    let s = score(&i, &i.programs[0], &a, 0, 1.);
-    assert!((s.buy - 1. / 6.).abs() < 1e-10);
+    let s = score(&i, &i.programs[0], &a, 0, 1., Scoring::WholeLevels);
+    assert!((s.buy - 1. / 7.).abs() < 1e-10);
     assert!(s.qualifies);
-    let s = score(&i, &i.programs[0], &[q(false, 4100, 1000)], 0, 1.);
-    assert!((s.buy - 0.05).abs() < 1e-10);
+    let s = score(
+        &i,
+        &i.programs[0],
+        &[q(false, 4100, 1000)],
+        0,
+        1.,
+        Scoring::WholeLevels,
+    );
+    assert!((s.buy - 1. / 22.).abs() < 1e-10);
     i.book.no.clear();
     assert!(select(i.clone()).is_empty());
     i.book.no.insert(5000, 9999);
-    assert!(!score(&i, &i.programs[0], &a, 0, 1.).qualifies);
+    assert!(!score(&i, &i.programs[0], &a, 0, 1., Scoring::WholeLevels).qualifies);
 }
+#[test]
+fn whole_price_level_counts_on_either_side_until_better_depth_reaches_target() {
+    for outcome in [Outcome::YES, Outcome::NO] {
+        let mut i = input0();
+        i.market.outcome = outcome;
+        let (bid, ask) = if outcome == Outcome::YES {
+            (4000, 5000)
+        } else {
+            (5000, 6000)
+        };
+        let qs = [q(false, bid, 2500), q(true, ask, 2500)];
+        let measure = |i: &Input| score(i, &i.programs[0], &qs, 0, 1., Scoring::WholeLevels);
+        // Each tied level already meets target. Our share of each is 20%.
+        let s = measure(&i);
+        assert!((s.buy - 0.1).abs() < 1e-10 && (s.sell - 0.1).abs() < 1e-10);
+        i.book.yes.insert(4100, 9999);
+        i.book.no.insert(5100, 9999);
+        let s = measure(&i);
+        let expected = 0.5 * 1250. / (9999. + 6250.);
+        assert!((s.buy - expected).abs() < 1e-10 && (s.sell - expected).abs() < 1e-10);
+        i.book.yes.insert(4100, 10000);
+        i.book.no.insert(5100, 10000);
+        let s = measure(&i);
+        assert_eq!((s.buy, s.sell), (0., 0.));
+    }
+}
+
+#[test]
+fn optimizer_can_join_a_level_already_over_target() {
+    let mut i = input0();
+    i.market.max_buy_price = "0.40".into();
+    i.book.yes.insert(4000, 15000);
+    assert_eq!(select(i), [q(false, 4000, 25000)]);
+}
+
+#[test]
+fn deep_next_level_makes_small_best_quote_unpayable_and_legacy_replays() {
+    let mut i = input0();
+    i.market.outcome = Outcome::NO;
+    i.market.max_buy_price = "0.85".into();
+    i.book.no = [(8400, 500000)].into();
+    i.book.yes = [(1400, 200000)].into();
+    i.programs[0].target = 100000;
+    i.current = vec![q(false, 8500, 5882)];
+    let c = cycle(vec![i], 50 * USD);
+    let p = optimize(&c);
+    assert!(p.candidates[0][p.chosen[0]].quotes.is_empty());
+    let previous = p.candidates[0]
+        .iter()
+        .find(|r| r.quotes == c.inputs[0].current)
+        .unwrap();
+    assert_eq!(previous.reason, "no_payable_buy_reward");
+    assert!((previous.scores["program"].projected - 49.5 * 5882. / 505882.).abs() < 1e-10);
+    let mut old = json!(c);
+    old.as_object_mut().unwrap().remove("scoring");
+    let old: Cycle = serde_json::from_value(old).unwrap();
+    assert_eq!(old.scoring, Scoring::LegacyClipped);
+    let plan = optimize(&old);
+    assert_eq!(
+        plan.candidates[0][plan.chosen[0]].quotes,
+        old.inputs[0].current
+    );
+}
+
+#[test]
+fn pre_upgrade_estimates_are_preserved_separately() {
+    let mut old = json!(State::default());
+    old.as_object_mut().unwrap().remove("whole_level_accrued");
+    old["accrued"] = json!({"program":0.9});
+    let mut state: State = serde_json::from_value(old).unwrap();
+    assert!(state.accrued.is_empty());
+    state.accrued.insert("program".into(), 0.01);
+    let saved = json!(state);
+    assert_eq!(saved["accrued"]["program"], 0.9);
+    assert_eq!(saved["whole_level_accrued"]["program"], 0.01);
+}
+
 #[test]
 fn payout_cap_threshold_and_overlaps() {
     let mut i = input0();
@@ -287,42 +372,15 @@ fn replay_inputs_lossless() {
     assert_eq!(json!(optimize(&c)), json!(optimize(&again)));
 }
 
-#[tokio::test]
-async fn fake_exchange_reject_partial_fill_and_recovery() {
+fn mock_api(responses: Vec<(&'static str, u16, Value)>) -> (Api, std::thread::JoinHandle<()>) {
     use std::{
         io::{Read, Write},
         net::TcpListener,
     };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut api = Api::fake(listener.local_addr().unwrap().port(), Mode::Live);
+    let api = Api::fake(listener.local_addr().unwrap().port(), Mode::Live);
     let mock = std::thread::spawn(move || {
-        for (path, status, body) in [
-            (
-                "POST /portfolio/events/orders ",
-                400,
-                json!({"code":"post_only_cross"}),
-            ),
-            (
-                "POST /portfolio/events/orders ",
-                201,
-                json!({"client_order_id":"klb-example","order_id":"abc","remaining_count":"10.00","fill_count":"0.00"}),
-            ),
-            (
-                "GET /portfolio/fills?",
-                200,
-                json!({"fills":[{"order_id":"abc","fill_id":"f","count_fp":"1.00","yes_price_dollars":"0.4000","fee_cost":"0.0000","is_taker":false,"created_time":"2026-01-01T00:00:00Z"}]}),
-            ),
-            (
-                "POST /portfolio/events/orders/abc/decrease ",
-                200,
-                json!({"remaining_count":"5.00","order_id":"abc"}),
-            ),
-            (
-                "DELETE /portfolio/events/orders/abc?",
-                200,
-                json!({"reduced_by":"5.00","order_id":"abc"}),
-            ),
-        ] {
+        for (path, status, body) in responses {
             let (mut conn, _) = listener.accept().unwrap();
             let mut request = Vec::new();
             let mut buf = [0u8; 4096];
@@ -358,6 +416,38 @@ async fn fake_exchange_reject_partial_fill_and_recovery() {
             .unwrap();
         }
     });
+    (api, mock)
+}
+
+#[tokio::test]
+async fn fake_exchange_reject_partial_fill_and_recovery() {
+    let (mut api, mock) = mock_api(vec![
+        (
+            "POST /portfolio/events/orders ",
+            400,
+            json!({"code":"post_only_cross"}),
+        ),
+        (
+            "POST /portfolio/events/orders ",
+            201,
+            json!({"client_order_id":"klb-example","order_id":"abc","remaining_count":"10.00","fill_count":"0.00"}),
+        ),
+        (
+            "GET /portfolio/fills?",
+            200,
+            json!({"fills":[{"order_id":"abc","fill_id":"f","count_fp":"1.00","yes_price_dollars":"0.4000","fee_cost":"0.0000","is_taker":false,"created_time":"2026-01-01T00:00:00Z"}]}),
+        ),
+        (
+            "POST /portfolio/events/orders/abc/decrease ",
+            200,
+            json!({"remaining_count":"5.00","order_id":"abc"}),
+        ),
+        (
+            "DELETE /portfolio/events/orders/abc?",
+            200,
+            json!({"reduced_by":"5.00","order_id":"abc"}),
+        ),
+    ]);
     let mut s = State::default();
     let o = order();
     assert_eq!(api.create(&o).await.unwrap()["rejected"], 400);
@@ -489,4 +579,183 @@ fn invalid_fee_or_conflict_is_scoped_to_the_affected_market() {
         assert!(plan.candidates[0][plan.chosen[0]].quotes.is_empty());
         assert!(!plan.candidates[1][plan.chosen[1]].quotes.is_empty());
     }
+}
+
+fn resting_row(o: &Order) -> Value {
+    let (side, px) = o.quote.wire(o.outcome);
+    json!({"ticker":o.ticker,"client_order_id":o.client,"order_id":o.exchange,
+        "status":"resting","book_side":side,"yes_price_dollars":price(px),
+        "remaining_count_fp":count(o.quote.qty),"fill_count_fp":count(o.filled)})
+}
+
+#[test]
+fn cancellation_requires_exact_remaining_size_and_identity() {
+    for outcome in [Outcome::YES, Outcome::NO] {
+        let mut s = State::default();
+        let o = Order {
+            outcome,
+            exchange: Some("abc".into()),
+            filled: 1,
+            ..order()
+        };
+        s.orders.insert(o.client.clone(), o.clone());
+        let before = s.working();
+        let old = json!(s);
+        assert!(old.get("recent_cancels").is_none());
+        s = serde_json::from_value(old).unwrap();
+        for response in [
+            json!({"order_id":"abc","reduced_by":"9.99"}),
+            json!({"order_id":"abc","reduced_by":"10.01"}),
+            json!({"order_id":"wrong","reduced_by":"10.00"}),
+            json!({"order_id":"abc","client_order_id":"wrong","reduced_by":"10.00"}),
+            json!({"order_id":"abc"}),
+        ] {
+            assert!(!s.confirm_cancel(&o.client, &response, 1000));
+            assert_eq!(s.working(), before);
+            assert!(s.recent_cancels.is_empty());
+        }
+        let ack = json!({"order_id":"abc","client_order_id":o.client,"reduced_by":"10.00"});
+        assert!(s.confirm_cancel(&o.client, &ack, 1000));
+        assert_eq!(s.working(), 0);
+        s = serde_json::from_value(json!(s)).unwrap();
+        let row = resting_row(&o);
+        s.prune_cancels(10999);
+        assert!(s.stale_resting(&row));
+        for (field, other) in [
+            ("ticker", "EXAMPLE-B"),
+            ("client_order_id", "klb-other"),
+            ("order_id", "def"),
+            ("status", "executed"),
+            ("book_side", "invalid"),
+            ("yes_price_dollars", "0.4100"),
+            ("remaining_count_fp", "9.99"),
+            ("fill_count_fp", "0.02"),
+        ] {
+            let mut changed = row.clone();
+            changed[field] = json!(other);
+            assert!(!s.stale_resting(&changed), "{field}");
+        }
+        s.prune_cancels(11000);
+        assert!(!s.stale_resting(&row));
+    }
+}
+
+#[tokio::test]
+async fn lagging_resting_read_does_not_block_or_double_reserve() {
+    let o = Order {
+        exchange: Some("abc".into()),
+        ..order()
+    };
+    let ghost = resting_row(&o);
+    let mut manual = ghost.clone();
+    manual["client_order_id"] = json!("klb-other");
+    manual["order_id"] = json!("different");
+    let mut responses = vec![];
+    for extra in [false, true] {
+        let mut rows = vec![ghost.clone()];
+        if extra {
+            rows.push(manual.clone());
+        }
+        for _ in 0..2 {
+            responses.push(("GET /portfolio/orders?", 200, json!({"orders":rows})));
+        }
+        responses.push((
+            "GET /portfolio/positions?",
+            200,
+            json!({"market_positions":[]}),
+        ));
+        responses.push((
+            "GET /portfolio/balance?",
+            200,
+            json!({"balance_dollars":"100.00"}),
+        ));
+    }
+    let (mut api, mock) = mock_api(responses);
+    let mut s = State::default();
+    s.orders.insert(o.client.clone(), o.clone());
+    assert!(s.confirm_cancel(
+        &o.client,
+        &json!({"order_id":"abc","reduced_by":"10.00"}),
+        chrono::Utc::now().timestamp_millis()
+    ));
+    let tickers = vec![o.ticker.clone()];
+    let a = account(&mut api, &tickers, &mut s, true).await.unwrap();
+    assert!(a.resting.is_empty());
+    assert_eq!(a.cash, 100 * USD);
+    assert!(!conflict(&o.ticker, &s, &a, true));
+    let a = account(&mut api, &tickers, &mut s, true).await.unwrap();
+    assert_eq!(a.resting, vec![manual]);
+    assert!(conflict(&o.ticker, &s, &a, true));
+    assert_eq!(a.cash, 96 * USD);
+    assert_eq!(api.writes, 0);
+    mock.join().unwrap();
+}
+
+#[test]
+fn renewals_preserve_five_minute_bound_and_program_end() {
+    let mut i = input0();
+    i.programs[0].end = 2000;
+    let mut o = order();
+    let renew = |i: &Input, o: &Order, now| engine::renewal(i, o, now, 5).unwrap();
+    assert_eq!(renew(&i, &o, 984), None);
+    assert_eq!(renew(&i, &o, 985), Some(1285));
+    assert_eq!(renew(&i, &o, 1000), None);
+    let mut earlier = i.programs[0].clone();
+    earlier.end = 1010;
+    i.programs.push(earlier);
+    assert_eq!(renew(&i, &o, 985), Some(1010));
+    o.expires = 1010;
+    assert_eq!(renew(&i, &o, 995), None);
+    i.programs.clear();
+    assert!(engine::renewal(&i, &o, 995, 5).is_err());
+    o.quote.sell = true;
+    assert_eq!(renew(&i, &o, 995), Some(1295));
+}
+
+#[tokio::test]
+async fn expiry_only_amend_repeats_original_total_and_rejects_unexpected_changes() {
+    let path = "POST /portfolio/events/orders/abc/amend?subaccount=0 ";
+    let ok = json!({"order_id":"abc","client_order_id":"klb-example","ts_ms":100,"remaining_count":null,"fill_count":null});
+    let mut responses = vec![(path, 200, ok.clone()); 4];
+    for (k, v) in [
+        ("order_id", "wrong"),
+        ("client_order_id", "wrong"),
+        ("remaining_count", "9.99"),
+        ("fill_count", "0.01"),
+        ("average_fee_paid", "0.0001"),
+    ] {
+        let mut bad = ok.clone();
+        bad[k] = json!(v);
+        responses.push((path, 200, bad));
+    }
+    responses.push((path, 404, json!({"code":"order_not_found"})));
+    let (mut api, mock) = mock_api(responses);
+    let mut o = Order {
+        exchange: Some("abc".into()),
+        filled: 125,
+        ..order()
+    };
+    for outcome in [Outcome::YES, Outcome::NO] {
+        for sell in [false, true] {
+            o.outcome = outcome;
+            o.quote.sell = sell;
+            api.extend_expiry(&o, 1200).await.unwrap();
+            let body = &api.journal.last().unwrap()["data"]["body"];
+            let (side, px) = o.quote.wire(outcome);
+            assert_eq!(
+                *body,
+                json!({"client_order_id":o.client,"ticker":o.ticker,
+                "price":price(px),"count":"11.25","side":side,"expiration_time":1200,"exchange_index":-1})
+            );
+        }
+    }
+    for _ in 0..6 {
+        assert!(api.extend_expiry(&o, 1200).await.is_err());
+    }
+    mock.join().unwrap();
+    assert_eq!(api.writes, 10);
+    assert!(api.extend_expiry(&o, o.expires).await.is_err());
+    let mut paper = Api::fake(1, Mode::Paper);
+    assert!(paper.extend_expiry(&o, 1200).await.is_err());
+    assert_eq!(paper.writes, 0);
 }

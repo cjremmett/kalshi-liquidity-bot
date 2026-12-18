@@ -157,18 +157,85 @@ pub struct Account {
     pub conflicts: BTreeSet<String>,
     pub queue: Value,
 }
-pub async fn account(api: &mut Api, tickers: &[String], s: &State, live: bool) -> Result<Account> {
-    let raw = api
-        .pages(
-            "/portfolio/orders?subaccount=0&status=resting&limit=200",
-            "orders",
-        )
-        .await?;
+
+impl State {
+    // A smaller reduction may mean a fill raced the DELETE. Leave the entire
+    // reservation in place for reconciliation unless the full remainder is gone.
+    pub fn confirm_cancel(&mut self, client: &str, response: &Value, at_ms: i64) -> bool {
+        let Some(o) = self.orders.get(client) else {
+            return false;
+        };
+        if o.client != client
+            || o.exchange
+                .as_deref()
+                .is_none_or(|id| id.is_empty() || response["order_id"] != id)
+            || response.get("client_order_id").is_some_and(|v| v != client)
+            || num(&response["reduced_by"], 2).ok() != Some(o.quote.qty)
+        {
+            return false;
+        }
+        let order = self.orders.remove(client).unwrap();
+        self.recent_cancels
+            .insert(client.into(), ConfirmedCancel { order, at_ms });
+        true
+    }
+
+    pub(crate) fn prune_cancels(&mut self, now_ms: i64) {
+        self.recent_cancels
+            .retain(|_, c| (0..10_000).contains(&now_ms.saturating_sub(c.at_ms)));
+    }
+
+    pub(crate) fn stale_resting(&self, r: &Value) -> bool {
+        let Some(client) = r["client_order_id"].as_str() else {
+            return false;
+        };
+        let Some(c) = self.recent_cancels.get(client) else {
+            return false;
+        };
+        let o = &c.order;
+        let (side, px) = o.quote.wire(o.outcome);
+        !self.orders.contains_key(client)
+            && o.client == client
+            && o.exchange
+                .as_deref()
+                .is_some_and(|id| !id.is_empty() && r["order_id"] == id)
+            && r["ticker"] == o.ticker
+            && r["status"] == "resting"
+            && r["book_side"] == side
+            && num(&r["yes_price_dollars"], 4).ok() == Some(px)
+            && num(&r["remaining_count_fp"], 2).ok() == Some(o.quote.qty)
+            && num(&r["fill_count_fp"], 2).ok() == Some(o.filled)
+    }
+}
+
+pub async fn account(
+    api: &mut Api,
+    tickers: &[String],
+    s: &mut State,
+    live: bool,
+) -> Result<Account> {
+    const RESTING: &str = "/portfolio/orders?subaccount=0&status=resting&limit=200";
+    let mut raw = api.pages(RESTING, "orders").await?;
+    if live && !s.recent_cancels.is_empty() {
+        s.prune_cancels(chrono::Utc::now().timestamp_millis());
+        // REST can trail the matching engine. Retry the read once under the
+        // normal rate limiter. Never retry the DELETE or match by prefix.
+        if raw.iter().any(|r| s.stale_resting(r)) {
+            api.journal
+                .push(event("stale_resting", "", json!({"action":"reread"})));
+            raw = api.pages(RESTING, "orders").await?;
+            s.prune_cancels(chrono::Utc::now().timestamp_millis());
+        }
+    }
     let mut resting = vec![];
     let mut conflicts = BTreeSet::new();
     let mut manual = 0;
     for r in raw {
         let t = string(&r["ticker"])?;
+        if live && s.stale_resting(&r) {
+            api.journal.push(event("stale_resting", &t, r));
+            continue;
+        }
         if !live
             || !s
                 .orders

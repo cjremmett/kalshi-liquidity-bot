@@ -25,9 +25,9 @@ pub struct Plan {
     pub candidates: Vec<Vec<Candidate>>,
 }
 
-// A side is normalized independently. Assume competitors have priority at
-// each price. Only the part through target depth receives weight.
-fn share(i: &Input, p: &Program, qs: &[Quote], sell: bool) -> Option<f64> {
+// Kalshi adds every order at a price before testing the depth cutoff.
+// Queue priority only affects fills. Keep clipped scoring for replay only.
+fn share(i: &Input, p: &Program, qs: &[Quote], sell: bool, scoring: Scoring) -> Option<f64> {
     let no = (i.market.outcome == Outcome::NO) ^ sell;
     let mut levels: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
     let mut depth = 0;
@@ -63,8 +63,12 @@ fn share(i: &Input, p: &Program, qs: &[Quote], sell: bool) -> Option<f64> {
     let (mut own, mut total, mut left) = (0., 0., p.target);
     for (&px, &(a, b)) in levels.iter().rev() {
         let w = (p.discount as f64 / 10000.).powi((r - rank(px)).max(0));
-        own += w * (left - a).max(0).min(b) as f64;
-        total += w * left.min(a + b) as f64;
+        let (credited, depth) = match scoring {
+            Scoring::WholeLevels => (b, a + b),
+            Scoring::LegacyClipped => ((left - a).max(0).min(b), left.min(a + b)),
+        };
+        own += w * credited as f64;
+        total += w * depth as f64;
         left -= a + b;
         if left <= 0 {
             break;
@@ -73,11 +77,21 @@ fn share(i: &Input, p: &Program, qs: &[Quote], sell: bool) -> Option<f64> {
     Some(if total > 0. { own / total } else { 0. })
 }
 
-pub fn score(i: &Input, p: &Program, qs: &[Quote], at: i64, minimum: f64) -> Score {
+pub fn score(
+    i: &Input,
+    p: &Program,
+    qs: &[Quote],
+    at: i64,
+    minimum: f64,
+    scoring: Scoring,
+) -> Score {
     if !(p.start <= at && at < p.end) {
         return Score::default();
     }
-    let (Some(b), Some(s)) = (share(i, p, qs, false), share(i, p, qs, true)) else {
+    let (Some(b), Some(s)) = (
+        share(i, p, qs, false, scoring),
+        share(i, p, qs, true, scoring),
+    ) else {
         return Score::default();
     };
     let mut unit = p.pool as f64 / USD as f64 / (p.end - p.start) as f64 / 2.;
@@ -202,7 +216,7 @@ fn choices(i: &Input, c: &Cycle) -> Vec<Candidate> {
         } else {
             let mut buy = 0.;
             for p in &i.programs {
-                let s = score(i, p, &row.quotes, c.at, minimum);
+                let s = score(i, p, &row.quotes, c.at, minimum, c.scoring);
                 if s.qualifies {
                     row.rate += s.buy + s.sell;
                     buy += s.buy
@@ -275,21 +289,44 @@ fn choices(i: &Input, c: &Cycle) -> Vec<Candidate> {
         if asks.iter().map(|q| q.qty).sum::<i64>() != offered {
             continue;
         }
-        let ahead: i64 = i.book.side(side).range(px..).map(|(_, n)| n).sum();
+        let through: i64 = i.book.side(side).range(px..).map(|(_, n)| n).sum();
+        let better = through - i.book.side(side).get(&px).copied().unwrap_or(0);
+        let round_up = |qty: i64| (qty.max(0) + i.unit - 1) / i.unit * i.unit;
         let mut sizes = BTreeSet::new();
         for p in &i.programs {
-            let limit = (p.target - ahead).min(room / px);
+            let limit = match c.scoring {
+                Scoring::LegacyClipped => (p.target - through).min(room / px),
+                Scoring::WholeLevels => {
+                    if better >= p.target {
+                        continue;
+                    }
+                    // Once a level qualifies, extra size there can still
+                    // improve our share unless we already own the entire side.
+                    sizes.extend([
+                        round_up((p.target + 4) / 5 - through),
+                        round_up(p.target - through),
+                        round_up(p.target - i.book.side(side).values().sum::<i64>()),
+                    ]);
+                    if through == 0 {
+                        round_up(p.target).min(room / px)
+                    } else {
+                        room / px
+                    }
+                }
+            };
             if limit <= 0 {
                 continue;
             }
             for n in 1..=16 {
                 sizes.insert(limit * n / 16);
             }
-            sizes.extend([
-                p.target / 5 - ahead,
-                p.target - i.book.side(side).values().sum::<i64>(),
-                i.unit,
-            ]);
+            if c.scoring == Scoring::LegacyClipped {
+                sizes.extend([
+                    p.target / 5 - through,
+                    p.target - i.book.side(side).values().sum::<i64>(),
+                ]);
+            }
+            sizes.insert(i.unit);
         }
         for q in &i.current {
             if !q.sell && q.px == px {
@@ -316,10 +353,16 @@ fn choices(i: &Input, c: &Cycle) -> Vec<Candidate> {
                 for p in &i.programs {
                     let mut qs = asks.clone();
                     let mut budget = room;
-                    let mut left = p.target - ahead;
+                    let (mut left, front) = match c.scoring {
+                        Scoring::LegacyClipped => (p.target - through, p.target / 5 - through),
+                        Scoring::WholeLevels => (
+                            round_up(p.target - through),
+                            round_up((p.target + 4) / 5 - through),
+                        ),
+                    };
                     for (j, &x) in ticks[idx..idx + levels].iter().enumerate() {
                         let size = if j == 0 {
-                            (p.target / 5 - ahead).max(i.unit)
+                            front.max(i.unit)
                         } else {
                             left / (levels - j) as i64
                         };

@@ -53,7 +53,7 @@ ORDER BY id;
 ROLLBACK;
 ```
 
-Trace an order across cycles. Replace the synthetic client ID with one from the intent.
+Trace an order across cycles. Replace the synthetic client ID with one from the intent. For an unchanged order, the decision's `extend_expiry` map records proposed deadlines by client ID. Look for a successful amend request and an `order` event with action `extend_expiry` before counting a renewal. The order keeps its original identity. A `stale_resting` journal entry records a reread or an exact stale row excluded after a confirmed cancellation.
 
 ```sql
 SELECT ts,cycle,kind,data FROM journal
@@ -69,6 +69,8 @@ ORDER BY data->>'credit_id',id DESC;
 ```
 
 When investigating a missing order, compare the block, candidate `reason`, program projection, competing market allocations and retention bonus. Look for cancel/reduce-only iterations, expired quotes, crossing checks and API failures. For a fill, join its client ID back to intent, then its fill ID to the consumed lots. Distinguish exchange-confirmed facts from simulated queue consumption and model estimates.
+
+New cycles record `inputs.scoring = "WholeLevels"`. Replay interprets missing scoring versions as `LegacyClipped` to reproduce earlier allocations and candidate indices. The old calculation truncated the last qualifying price and placed competitors first. For forward estimates the worker starts a separate `whole_level_accrued` map in the checkpoint. It preserves the earlier `accrued` map for audit and excludes those estimates from eligibility and daily totals. This can understate partial-period earnings after an upgrade. Exchange credits and historical journal entries remain unchanged.
 
 ## Reproduce a decision
 

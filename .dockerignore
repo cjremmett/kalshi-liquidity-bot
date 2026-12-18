@@ -6,6 +6,7 @@ config.*.toml
 !config.example.toml
 *.pem
 *.key
+kalshi-*-key.txt
 *.log
 *.parquet
 /target

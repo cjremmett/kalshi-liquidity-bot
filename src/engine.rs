@@ -29,6 +29,28 @@ pub fn funding_ok(c: &Config, s: &State, cash: i64) -> bool {
     cash >= s.working() && cash + s.invested() >= c.required()
 }
 
+fn deadline(i: &Input, q: &Quote, now: i64) -> Result<i64> {
+    let limit = now + 300;
+    if q.sell {
+        return Ok(limit);
+    }
+    Ok(limit.min(
+        i.programs
+            .iter()
+            .map(|p| p.end)
+            .min()
+            .context("no program")?,
+    ))
+}
+
+pub(crate) fn renewal(i: &Input, o: &Order, now: i64, interval: u64) -> Result<Option<i64>> {
+    if o.expires > now + interval as i64 + 10 || o.expires <= now {
+        return Ok(None);
+    }
+    let expires = deadline(i, &o.quote, now)?;
+    Ok((expires > o.expires && expires > now + 2).then_some(expires))
+}
+
 impl Engine {
     fn live(&self) -> bool {
         self.config.bot.mode == Mode::Live
@@ -51,14 +73,12 @@ impl Engine {
         let mut events = vec![];
 
         for k in keys {
-            let Some(order) = self.state.orders.get(k).cloned() else {
+            let Some(mut order) = self.state.orders.get(k).cloned() else {
                 continue;
             };
-            let mut confirmed = false;
-            if self.live() {
+            let confirmed = if self.live() {
                 // If POST timed out, recover only by the exact client ID.
                 // Never issue a broad cancellation, even on emergency stop.
-                let mut order = order.clone();
                 if order.exchange.is_none()
                     && let Ok(rows) = self
                         .api
@@ -78,19 +98,17 @@ impl Engine {
                     self.state.orders.insert(k.clone(), order.clone());
                 }
                 if let Some(id) = &order.exchange {
-                    match self.api.cancel(id, &order.ticker).await {
-                        Ok(r) if r["order_id"] == *id => {
-                            confirmed = num(&r["reduced_by"], 2).ok() == Some(order.quote.qty)
-                        }
-                        _ => {}
-                    }
+                    self.api.cancel(id, &order.ticker).await.is_ok_and(|r| {
+                        self.state
+                            .confirm_cancel(k, &r, Utc::now().timestamp_millis())
+                    })
+                } else {
+                    false
                 }
             } else {
-                confirmed = true
-            }
-            if confirmed {
                 self.state.orders.remove(k);
-            }
+                true
+            };
             events.push(event(
                 "order",
                 &order.ticker,
@@ -109,7 +127,7 @@ impl Engine {
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            let a = account(&mut self.api, &ts, &self.state, true).await?;
+            let a = account(&mut self.api, &ts, &mut self.state, true).await?;
             let mut next = self.state.clone();
             let mut events = vec![];
             reconcile(&mut self.api, &mut next, &a, &mut events).await?;
@@ -126,6 +144,35 @@ impl Engine {
         let keys = self.state.orders.keys().cloned().collect::<Vec<_>>();
         self.cancel(&keys, reason).await
     }
+    async fn check_write(
+        &self,
+        t: &str,
+        q: &Quote,
+        outcome: Outcome,
+        generation: u64,
+        cycle_time: i64,
+    ) -> Result<bool> {
+        ensure!(self.db.halted().await?.is_none(), "operator stop");
+        ensure!(
+            Utc::now().timestamp() - cycle_time <= 10,
+            "stale evaluation"
+        );
+        let g = self.feed.as_ref().context("feed")?.cache.lock().unwrap();
+        ensure!(g.ready && g.generation == generation, "feed changed");
+        let book = g.books.get(t).context("missing book")?;
+        let (side, px) = q.wire(outcome);
+        let opposite = book
+            .side(side == "bid")
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0);
+        if opposite + if side == "bid" { px } else { ONE - px } >= ONE {
+            self.wake.notify_one();
+            return Ok(false);
+        }
+        Ok(true)
+    }
     async fn submit(
         &mut self,
         i: &Input,
@@ -135,23 +182,11 @@ impl Engine {
     ) -> Result<()> {
         let t = &i.market.ticker;
         let now = Utc::now().timestamp();
-        ensure!(self.db.halted().await?.is_none(), "operator stop");
-        ensure!(now - cycle_time <= 10, "stale evaluation");
+        if !self
+            .check_write(t, q, i.market.outcome, generation, cycle_time)
+            .await?
         {
-            let g = self.feed.as_ref().context("feed")?.cache.lock().unwrap();
-            ensure!(g.ready && g.generation == generation, "feed changed");
-            let book = g.books.get(t).context("missing book")?;
-            let (side, px) = q.wire(i.market.outcome);
-            let opposite = book
-                .side(side == "bid")
-                .keys()
-                .next_back()
-                .copied()
-                .unwrap_or(0);
-            if opposite + if side == "bid" { px } else { ONE - px } >= ONE {
-                self.wake.notify_one();
-                return Ok(());
-            }
+            return Ok(());
         }
         let mut proposed = self.state.quotes(t);
         proposed.push(q.clone());
@@ -162,15 +197,9 @@ impl Engine {
                         <= self.config.cap()),
             "unsafe execution transition"
         );
-        let mut expires = now + 300;
-        if !q.sell {
-            let Some(end) = i.programs.iter().map(|p| p.end).min() else {
-                bail!("no program")
-            };
-            expires = expires.min(end);
-            if expires <= now + 2 {
-                return Ok(());
-            }
+        let expires = deadline(i, q, now)?;
+        if expires <= now + 2 {
+            return Ok(());
         }
         let client = format!("klb-{}", uid());
         let no = (i.market.outcome == Outcome::NO) ^ q.sell;
@@ -226,6 +255,7 @@ impl Engine {
     async fn execute(&mut self, c: &Cycle, p: &Plan, generation: u64) -> Result<()> {
         let mut cancel = vec![];
         let mut reduce = vec![];
+        let mut renew = vec![];
         let mut create = vec![];
         let mut actions = vec![];
         for (i, input) in c.inputs.iter().enumerate() {
@@ -233,20 +263,21 @@ impl Engine {
             let row = &p.candidates[i][p.chosen[i]];
             let mut target = row.quotes.clone();
             let mut retained = vec![];
+            let mut extensions = Map::new();
             for (key, o) in self.state.orders.iter().filter(|(_, o)| o.ticker == *t) {
-                let soon =
-                    o.expires <= c.at + (self.config.bot.evaluation_interval_seconds as i64 + 10);
-                let refreshing =
-                    soon && (o.quote.sell || input.programs.iter().all(|p| p.end > o.expires));
                 if let Some(pos) = target
                     .iter()
-                    .position(|q| q == &o.quote && !refreshing && o.outcome == input.market.outcome)
+                    .position(|q| q == &o.quote && o.outcome == input.market.outcome)
                 {
                     target.remove(pos);
                     retained.push(key.clone());
+                    if let Some(expires) =
+                        renewal(input, o, c.at, self.config.bot.evaluation_interval_seconds)?
+                    {
+                        extensions.insert(key.clone(), expires);
+                    }
                 } else if let Some(pos) = target.iter().position(|q| {
-                    !refreshing
-                        && q.px == o.quote.px
+                    q.px == o.quote.px
                         && q.sell == o.quote.sell
                         && q.qty < o.quote.qty
                         && o.outcome == input.market.outcome
@@ -257,7 +288,15 @@ impl Engine {
                 }
             }
             let reason = input.blocked.as_deref().unwrap_or(&row.reason);
-            actions.push(event("decision",t,json!({"reason":reason,"choice":p.chosen[i],"keep":retained,"create":target,"target":row.quotes})));
+            actions.push(event(
+                "decision",
+                t,
+                json!({
+                    "reason":reason, "choice":p.chosen[i], "keep":retained,
+                    "extend_expiry":extensions, "create":target, "target":row.quotes
+                }),
+            ));
+            renew.extend(extensions);
             if let Some(reason) = &input.blocked {
                 if self.state.blocked.get(t) != Some(reason) {
                     self.state.blocked.insert(t.clone(), reason.clone());
@@ -302,6 +341,30 @@ impl Engine {
         if reducing && self.live() {
             self.wake.notify_one();
             return Ok(());
+        }
+        for (key, expires) in renew {
+            let o = &self.state.orders[&key];
+            if o.expires <= Utc::now().timestamp()
+                || !self
+                    .check_write(&o.ticker, &o.quote, o.outcome, generation, c.at)
+                    .await?
+            {
+                continue;
+            }
+            if self.live() {
+                self.api
+                    .extend_expiry(o, expires)
+                    .await
+                    .context("ambiguous expiry submission")?;
+            }
+            let o = self.state.orders.get_mut(&key).unwrap();
+            o.expires = expires;
+            let updated = event(
+                "order",
+                &o.ticker,
+                json!({"action":"extend_expiry","client":key,"expires":expires}),
+            );
+            self.flush(vec![updated]).await?;
         }
         for (i, q) in create {
             self.submit(&c.inputs[i], &q, generation, c.at).await?;
@@ -382,7 +445,7 @@ impl Engine {
             .await?;
         let markets = raw["markets"].as_array().context("missing markets")?;
         let exchange = self.api.get("/exchange/status").await?;
-        let a = account(&mut self.api, &ts, &self.state, live).await?;
+        let a = account(&mut self.api, &ts, &mut self.state, live).await?;
         let mut events = vec![];
         if live {
             let mut next = self.state.clone();
@@ -481,6 +544,7 @@ impl Engine {
         let available = (self.config.cap() - self.state.invested()).max(0);
         Ok((
             Cycle {
+                scoring: Scoring::WholeLevels,
                 at: now,
                 inputs,
                 available,
@@ -523,7 +587,7 @@ impl Engine {
             }
             for j in 0..i.programs.len() {
                 let p = &i.programs[j];
-                let s = score(i, p, &i.current, cycle.at, 1.);
+                let s = score(i, p, &i.current, cycle.at, 1., cycle.scoring);
                 let earned = (s.buy + s.sell) * dt.min((cycle.at - p.start) as f64);
                 let total = self.state.accrued.entry(p.id.clone()).or_default();
                 *total += earned;
